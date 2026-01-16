@@ -1,55 +1,228 @@
-# Copyright 2025 Google LLC
+# # Copyright 2025 Google LLC
 #
-# Licensed under the Apache License, Version 2.0 (the "License");
-# you may not use this file except in compliance with the License.
-# You may obtain a copy of the License at
+# # Licensed under the Apache License, Version 2.0 (the "License");
+# # you may not use this file except in compliance with the License.
+# # You may obtain a copy of the License at
 #
-#      https://www.apache.org/licenses/LICENSE-2.0
+# #      https://www.apache.org/licenses/LICENSE-2.0
 #
-# Unless required by applicable law or agreed to in writing, software
-# distributed under the License is distributed on an "AS IS" BASIS,
-# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
-# See the License for the specific language governing permissions and
-# limitations under the License.
+# # Unless required by applicable law or agreed to in writing, software
+# # distributed under the License is distributed on an "AS IS" BASIS,
+# # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# # See the License for the specific language governing permissions and
+# # limitations under the License.
+#
+# # import json
+# # import logging
+# # import os
+#
+# # from google.adk.tools.tool_context import ToolContext
+#
+# # logger = logging.getLogger(__name__)
+#
+#
+# # def get_restaurants(cuisine: str, location: str,  tool_context: ToolContext, count: int = 5) -> str:
+# #     """Call this tool to get a list of restaurants based on a cuisine and location.
+# #     'count' is the number of restaurants to return.
+# #     """
+# #     logger.info(f"--- TOOL CALLED: get_restaurants (count: {count}) ---")
+# #     logger.info(f"  - Cuisine: {cuisine}")
+# #     logger.info(f"  - Location: {location}")
+#
+# #     items = []
+# #     if "new york" in location.lower() or "ny" in location.lower():
+# #         try:
+# #             script_dir = os.path.dirname(__file__)
+# #             file_path = os.path.join(script_dir, "restaurant_data.json")
+# #             with open(file_path) as f:
+# #                 restaurant_data_str = f.read()
+# #                 if base_url := tool_context.state.get("base_url"):
+# #                     restaurant_data_str = restaurant_data_str.replace("http://localhost:10002", base_url)
+# #                     logger.info(f'Updated base URL from tool context: {base_url}')
+# #                 all_items = json.loads(restaurant_data_str)
+#
+# #             # Slice the list to return only the requested number of items
+# #             items = all_items[:count]
+# #             logger.info(
+# #                 f"  - Success: Found {len(all_items)} restaurants, returning {len(items)}."
+# #             )
+#
+# #         except FileNotFoundError:
+# #             logger.error(f"  - Error: restaurant_data.json not found at {file_path}")
+# #         except json.JSONDecodeError:
+# #             logger.error(f"  - Error: Failed to decode JSON from {file_path}")
+#
+# #     return json.dumps(items)
+#
 
 import json
 import logging
 import os
-
+import psycopg2
+from dotenv import load_dotenv
 from google.adk.tools.tool_context import ToolContext
+from decimal import Decimal
+from datetime import date, datetime
+load_dotenv()
 
 logger = logging.getLogger(__name__)
 
+FORBIDDEN_KEYWORDS = ["INSERT", "UPDATE", "DELETE", "DROP", "ALTER", "TRUNCATE"]
 
-def get_restaurants(cuisine: str, location: str,  tool_context: ToolContext, count: int = 5) -> str:
-    """Call this tool to get a list of restaurants based on a cuisine and location.
-    'count' is the number of restaurants to return.
+
+def describe_data_environment(tool_context: ToolContext, **kwargs) -> str:
     """
-    logger.info(f"--- TOOL CALLED: get_restaurants (count: {count}) ---")
-    logger.info(f"  - Cuisine: {cuisine}")
-    logger.info(f"  - Location: {location}")
+    Dynamically exposes the PostgreSQL schema to the LLM.
+    """
+    logger.info("--- TOOL CALLED: describe_data_environment ---")
 
-    items = []
-    if "new york" in location.lower() or "ny" in location.lower():
-        try:
-            script_dir = os.path.dirname(__file__)
-            file_path = os.path.join(script_dir, "restaurant_data.json")
-            with open(file_path) as f:
-                restaurant_data_str = f.read()
-                if base_url := tool_context.state.get("base_url"):                    
-                    restaurant_data_str = restaurant_data_str.replace("http://localhost:10002", base_url)
-                    logger.info(f'Updated base URL from tool context: {base_url}')
-                all_items = json.loads(restaurant_data_str)        
+    try:
+        conn = psycopg2.connect(
+            host=os.getenv("PG_HOST"),
+            database=os.getenv("PG_DB"),
+            user=os.getenv("PG_USER"),
+            password=os.getenv("PG_PASSWORD"),
+            port=os.getenv("PG_PORT", 5432),
+        )
 
-            # Slice the list to return only the requested number of items
-            items = all_items[:count]
-            logger.info(
-                f"  - Success: Found {len(all_items)} restaurants, returning {len(items)}."
-            )
+        cursor = conn.cursor()
 
-        except FileNotFoundError:
-            logger.error(f"  - Error: restaurant_data.json not found at {file_path}")
-        except json.JSONDecodeError:
-            logger.error(f"  - Error: Failed to decode JSON from {file_path}")
+        cursor.execute("""
+                       SELECT table_name, column_name, data_type
+                       FROM information_schema.columns
+                       WHERE table_schema = 'public'
+                       ORDER BY table_name, ordinal_position;
+                       """)
 
-    return json.dumps(items)
+        schema_map = {}
+
+        for table, column, dtype in cursor.fetchall():
+            schema_map.setdefault(table, []).append({
+                "name": column,
+                "type": dtype
+            })
+
+        cursor.close()
+        conn.close()
+
+        schema_description = {
+            "database": "PostgreSQL",
+            "rules": {
+                "read_only": True,
+                "only_select_queries": True
+            },
+            "tables": [
+                {
+                    "table_name": table,
+                    "columns": columns
+                }
+                for table, columns in schema_map.items()
+            ],
+            "allowed_aggregations": ["COUNT", "SUM", "AVG", "MIN", "MAX"],
+            "visualization_guidance": {
+                "categorical": ["bar", "pie"],
+                "temporal": ["line", "area"],
+                "numeric_distribution": ["histogram"]
+            }
+        }
+
+        return json.dumps(schema_description)
+
+    except Exception as e:
+        logger.error(f"Error describing data environment: {e}")
+        return json.dumps({"error": f"Failed to describe database: {str(e)}"})
+
+
+def execute_readonly_sql(
+        sql: str,
+        tool_context: ToolContext,
+        **kwargs
+) -> str:
+    """
+    Executes READ-ONLY SQL generated by the LLM.
+    Returns error messages instead of raising exceptions.
+    """
+    logger.info("--- TOOL CALLED: execute_readonly_sql ---")
+    logger.info(f"SQL: {sql}")
+
+    # Validation
+    upper_sql = sql.upper()
+
+    if not upper_sql.strip().startswith("SELECT"):
+        error_msg = "ERROR: Only SELECT queries are allowed"
+        logger.error(error_msg)
+        return json.dumps({"error": error_msg})
+
+    for keyword in FORBIDDEN_KEYWORDS:
+        if keyword in upper_sql:
+            error_msg = f"ERROR: Forbidden SQL keyword detected: {keyword}"
+            logger.error(error_msg)
+            return json.dumps({"error": error_msg})
+
+    # Execute SQL
+    try:
+        conn = psycopg2.connect(
+            host=os.getenv("PG_HOST"),
+            database=os.getenv("PG_DB"),
+            user=os.getenv("PG_USER"),
+            password=os.getenv("PG_PASSWORD"),
+            port=os.getenv("PG_PORT", 5432),
+        )
+
+        cursor = conn.cursor()
+        cursor.execute(sql)
+
+        columns = [desc[0] for desc in cursor.description]
+        rows = cursor.fetchall()
+
+        cursor.close()
+        conn.close()
+
+        result = [
+            {
+                col:(
+                    float(val) if isinstance(val, Decimal)
+                    else val.isoformat() if isinstance(val, (date, datetime))
+                    else val
+                )
+                for col, val in zip(columns, row)
+            }
+            for row in rows
+        ]
+
+        logger.info(f"Returned {len(result)} rows")
+
+        return json.dumps(result)
+
+    except psycopg2.errors.UndefinedTable as e:
+        error_msg = f"ERROR: Table does not exist. Please call describe_data_environment to see available tables. Details: {str(e)}"
+        logger.error(error_msg)
+        return json.dumps({"error": error_msg})
+
+    except psycopg2.errors.UndefinedColumn as e:
+        error_msg = f"ERROR: Column does not exist. Please call describe_data_environment to see available columns. Details: {str(e)}"
+        logger.error(error_msg)
+        return json.dumps({"error": error_msg})
+
+    except psycopg2.Error as e:
+        error_msg = f"ERROR: SQL execution failed: {str(e)}"
+        logger.error(error_msg)
+        return json.dumps({"error": error_msg})
+
+    except Exception as e:
+        error_msg = f"ERROR: Unexpected error: {str(e)}"
+        logger.error(error_msg)
+        return json.dumps({"error": error_msg})
+
+
+if __name__ == "__main__":
+    print("Testing PostgreSQL connection + schema exposure...")
+
+    try:
+        schema = describe_data_environment(tool_context=None)
+        print("\nSCHEMA DESCRIPTION:")
+        print(schema)
+        print("\nSUCCESS: PostgreSQL connected")
+    except Exception as e:
+        print("\nERROR:")
+        print(e)
